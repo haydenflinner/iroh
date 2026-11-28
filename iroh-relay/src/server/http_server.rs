@@ -741,6 +741,9 @@ impl RelayServiceWithNotify {
 pub struct RelayServiceWithNotify {
     service: RelayService,
     on_establish: Arc<Notify>,
+    /// The connection's TCP peer, stored on each request
+    /// ([`super::PeerAddr`]).
+    peer: Option<SocketAddr>,
 }
 
 impl RelayServiceWithNotify {
@@ -752,7 +755,16 @@ impl RelayServiceWithNotify {
         Self {
             service,
             on_establish,
+            peer: None,
         }
+    }
+
+    /// Names the connection's TCP peer. Each request then carries it as a
+    /// [`super::PeerAddr`] extension, which access control reads
+    /// ([`super::ClientRequest::client_ip`]).
+    pub fn with_peer(mut self, peer: Option<SocketAddr>) -> Self {
+        self.peer = peer;
+        self
     }
 }
 
@@ -761,7 +773,10 @@ impl Service<Request<Incoming>> for RelayServiceWithNotify {
     type Error = HyperError;
     type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
 
-    fn call(&self, req: Request<Incoming>) -> Self::Future {
+    fn call(&self, mut req: Request<Incoming>) -> Self::Future {
+        if let Some(peer) = self.peer {
+            req.extensions_mut().insert(super::PeerAddr(peer));
+        }
         // Create a client if the request hits the relay endpoint.
         if matches!(
             (req.method(), req.uri().path()),
@@ -1058,7 +1073,8 @@ impl RelayService {
         // We create a notification token to be triggered once the connection is fully established
         // and passed to the relay server.
         let on_establish = Arc::new(Notify::new());
-        let service = RelayServiceWithNotify::new(self, on_establish.clone());
+        let peer = stream.peer_addr().ok();
+        let service = RelayServiceWithNotify::new(self, on_establish.clone()).with_peer(peer);
 
         // This is the main connection future, driving the connection to completion.
         let serve_fut = async move {

@@ -18,7 +18,7 @@
 use std::{
     borrow::Cow,
     future::Future,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     num::NonZeroU32,
     path::PathBuf,
     pin::Pin,
@@ -61,6 +61,7 @@ use crate::{
     tls::CaTlsConfig,
 };
 
+pub mod addr_limits;
 pub mod client;
 pub mod clients;
 pub mod http_server;
@@ -71,6 +72,7 @@ pub mod streams;
 pub mod testing;
 
 pub use self::{
+    addr_limits::{AddrLimits, AddrLimitsConfig},
     http_server::{Handlers, RelayService},
     metrics::{Metrics, RelayMetrics},
     resolver::{DEFAULT_CERT_RELOAD_INTERVAL, reloading_resolver},
@@ -274,7 +276,51 @@ impl ClientRequest {
             .find(|(name, _)| name == AUTH_TOKEN_URL_QUERY_PARAM)
             .map(|(_, value)| value.into_owned())
     }
+
+    /// Returns the TCP peer address of the client's connection, when the
+    /// relay's own HTTP server accepted it.
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.request.extensions.get::<PeerAddr>().map(|p| p.0)
+    }
+
+    /// Returns the client's IP address.
+    ///
+    /// That is the TCP peer, unless the peer is a loopback address. A
+    /// loopback peer is a reverse proxy on the same host (Caddy in front of
+    /// the relay), so the last `X-Forwarded-For` entry, the one the proxy
+    /// wrote, names the client. A non-loopback peer's `X-Forwarded-For` is
+    /// never trusted, because a client can write that header itself.
+    // r[impl relay.addr.limits]
+    pub fn client_ip(&self) -> Option<IpAddr> {
+        let peer = self.peer_addr().map(|a| a.ip().to_canonical());
+        let forwarded = || {
+            self.request
+                .headers
+                .get_all("x-forwarded-for")
+                .iter()
+                .last()?
+                .to_str()
+                .ok()?
+                .rsplit(',')
+                .next()?
+                .trim()
+                .parse::<IpAddr>()
+                .ok()
+                .map(|ip| ip.to_canonical())
+        };
+        match peer {
+            Some(ip) if ip.is_loopback() => forwarded().or(Some(ip)),
+            other => other,
+        }
+    }
 }
+
+/// The TCP peer of a client's HTTP connection.
+///
+/// The relay's HTTP server stores it in each request's extensions, so
+/// [`ClientRequest::peer_addr`] can read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerAddr(pub SocketAddr);
 
 /// Controls which endpoints may use the relay and observes their lifecycle.
 ///

@@ -34,6 +34,11 @@ use webpki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 const DEV_MODE_HTTP_PORT: u16 = 3340;
 /// The header name for setting the endpoint id in HTTP auth requests.
 const X_IROH_ENDPOINT_ID: &str = "X-Iroh-NodeId";
+/// The client's IP address on an HTTP access check
+/// ([`ClientRequest::client_ip`]), when the relay knows it.
+const X_IROH_CLIENT_ADDR: &str = "X-Iroh-Client-Addr";
+/// How long an HTTP access check may take before it counts as unreachable.
+const HTTP_ACCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// Environment variable to read a bearer token for HTTP auth requests from.
 const ENV_HTTP_BEARER_TOKEN: &str = "IROH_RELAY_HTTP_BEARER_TOKEN";
 /// Environment variable to verify relay access (without an external auth service)
@@ -207,6 +212,11 @@ struct HttpAccessConfig {
     /// If both the config and the environment variable are set, the value from the environment variable
     /// is used.
     bearer_token: Option<String>,
+    /// Admit a client when the HTTP endpoint can't be reached (refused,
+    /// timed out). An answer other than `200 true` still denies. Off by
+    /// default.
+    #[serde(default)]
+    fail_open: bool,
 }
 
 impl TryFrom<AccessConfig> for Arc<dyn iroh_relay::server::DynAccessControl> {
@@ -296,9 +306,13 @@ impl AccessControl for HttpAccess {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
         debug!(url=%self.config.url, "Check relay access via HTTP POST");
 
-        match http_access_check_inner(&self.client, &self.config, request.endpoint_id()).await {
+        match http_access_check_inner(&self.client, &self.config, request).await {
             Ok(()) => {
                 debug!("HTTP access check OK: Allow access");
+                Access::Allow
+            }
+            Err(HttpAccessError::Unreachable(err)) if self.config.fail_open => {
+                warn!("HTTP access check unreachable, fail_open: Allow access (reason: {err:#})");
                 Access::Allow
             }
             Err(err) => {
@@ -309,29 +323,52 @@ impl AccessControl for HttpAccess {
     }
 }
 
+/// Why an HTTP access check did not admit a client.
+#[derive(Debug)]
+enum HttpAccessError {
+    /// The endpoint could not be reached or did not answer in time.
+    Unreachable(String),
+    /// The endpoint answered, and the answer was not `200 true`.
+    Denied(String),
+}
+
+impl std::fmt::Display for HttpAccessError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HttpAccessError::Unreachable(e) => write!(f, "unreachable: {e}"),
+            HttpAccessError::Denied(e) => write!(f, "denied: {e}"),
+        }
+    }
+}
+
+// r[impl keeper.relay.access]
 async fn http_access_check_inner(
     client: &reqwest::Client,
     config: &HttpAccessConfig,
-    endpoint_id: EndpointId,
-) -> Result<()> {
-    let mut request = client
+    request: &ClientRequest,
+) -> Result<(), HttpAccessError> {
+    let mut req = client
         .post(config.url.clone())
-        .header(X_IROH_ENDPOINT_ID, endpoint_id.to_string());
-    if let Some(token) = config.bearer_token.as_ref() {
-        request = request.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+        .timeout(HTTP_ACCESS_TIMEOUT)
+        .header(X_IROH_ENDPOINT_ID, request.endpoint_id().to_string());
+    if let Some(ip) = request.client_ip() {
+        req = req.header(X_IROH_CLIENT_ADDR, ip.to_string());
     }
-
-    match request.send().await {
+    if let Some(token) = config.bearer_token.as_ref() {
+        req = req.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let denied = HttpAccessError::Denied;
+    match req.send().await {
         Err(err) => {
             warn!("Failed to retrieve response for HTTP access check: {err:#}");
-            Err(err).std_context("Failed to fetch response")
+            Err(HttpAccessError::Unreachable(format!("{err:#}")))
         }
         Ok(res) if res.status() == StatusCode::OK => match res.text().await {
             Ok(text) if text == "true" => Ok(()),
-            Ok(_) => bail_any!("Invalid response text (must be 'true')"),
-            Err(err) => Err(err).std_context("Failed to read response"),
+            Ok(_) => Err(denied("Invalid response text (must be 'true')".into())),
+            Err(err) => Err(HttpAccessError::Unreachable(format!("{err:#}"))),
         },
-        Ok(res) => bail_any!("Received invalid status code ({})", res.status()),
+        Ok(res) => Err(denied(format!("Received invalid status code ({})", res.status()))),
     }
 }
 
@@ -510,6 +547,22 @@ struct Limits {
     accept_conn_burst: Option<usize>,
     /// Rate limiting configuration per client.
     client: Option<PerClientRateLimitConfig>,
+    /// Connection limits per client address ([`iroh_relay::server::AddrLimits`]).
+    addr: Option<AddrLimitsToml>,
+}
+
+/// `[limits.addr]`: connection limits per client address (an IPv4
+/// address, or an IPv6 /64). Endpoints in `limits.client.exempt` skip
+/// them. The address is the TCP peer, or the last `X-Forwarded-For`
+/// entry when the peer is a loopback proxy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AddrLimitsToml {
+    /// Live connections one address may hold.
+    max_conns: usize,
+    /// New connections one address may open per minute, steady.
+    conns_per_minute: f64,
+    /// New connections one address may open at once.
+    conns_burst: f64,
 }
 
 /// Rate limit configuration for each connected client.
@@ -780,6 +833,20 @@ async fn build_relay_config(cfg: Config) -> Result<relay::ServerConfig> {
         relay_config.limits = limits;
         relay_config.key_cache_capacity = cfg.key_cache_capacity;
         relay_config.access = cfg.access.clone().try_into()?;
+        if let Some(a) = cfg.limits.as_ref().and_then(|l| l.addr.as_ref()) {
+            if a.max_conns == 0 || a.conns_per_minute <= 0.0 || a.conns_burst < 1.0 {
+                bail_any!("limits.addr: max_conns, conns_per_minute and conns_burst must be positive");
+            }
+            relay_config.access = Arc::new(iroh_relay::server::AddrLimits::new(
+                relay_config.access,
+                iroh_relay::server::AddrLimitsConfig {
+                    max_conns: a.max_conns,
+                    conns_per_minute: a.conns_per_minute,
+                    conns_burst: a.conns_burst,
+                },
+                relay_config.limits.client_rx_exempt.clone(),
+            ));
+        }
         Some(relay_config)
     } else {
         None
@@ -870,7 +937,8 @@ mod tests {
             config.access,
             AccessConfig::Http(HttpAccessConfig {
                 url: "https://example.com/foo/bar?boo=baz".parse().unwrap(),
-                bearer_token: None
+                bearer_token: None,
+                fail_open: false,
             })
         );
         let config = r#"
@@ -883,7 +951,8 @@ mod tests {
             config.access,
             AccessConfig::Http(HttpAccessConfig {
                 url: "https://example.com/foo/bar?boo=baz".parse().unwrap(),
-                bearer_token: Some("foo".to_string())
+                bearer_token: Some("foo".to_string()),
+                fail_open: false,
             })
         );
 
@@ -896,7 +965,8 @@ mod tests {
             config.access,
             AccessConfig::Http(HttpAccessConfig {
                 url: "https://example.com/foo".parse().unwrap(),
-                bearer_token: None
+                bearer_token: None,
+                fail_open: false,
             })
         );
 
@@ -909,7 +979,8 @@ mod tests {
             config.access,
             AccessConfig::Http(HttpAccessConfig {
                 url: "https://example.com/foo".parse().unwrap(),
-                bearer_token: Some("foo".to_string())
+                bearer_token: Some("foo".to_string()),
+                fail_open: false,
             })
         );
 
@@ -969,6 +1040,105 @@ mod tests {
         let relay_config = build_relay_config(config).await?;
         assert!(relay_config.relay.is_some());
 
+        Ok(())
+    }
+
+    fn request_from(peer: &str, xff: Option<&str>) -> ClientRequest {
+        let mut b = http::Request::builder().uri("/relay");
+        if let Some(x) = xff {
+            b = b.header("x-forwarded-for", x);
+        }
+        let (mut parts, _) = b.body(()).unwrap().into_parts();
+        parts
+            .extensions
+            .insert(relay::PeerAddr(peer.parse().unwrap()));
+        let mut rng = ChaCha8Rng::seed_from_u64(1);
+        let id = SecretKey::from_bytes(&rng.random()).public();
+        ClientRequest::new(id, iroh_relay::http::ProtocolVersion::V1, parts)
+    }
+
+    // r[verify relay.addr.limits]
+    #[test]
+    fn client_ip_trusts_only_a_loopback_proxy() {
+        // Behind Caddy on loopback: the last X-Forwarded-For entry.
+        let r = request_from("127.0.0.1:5000", Some("10.9.9.9, 203.0.113.7"));
+        assert_eq!(r.client_ip(), Some("203.0.113.7".parse().unwrap()));
+        // No header: the loopback peer itself.
+        let r = request_from("127.0.0.1:5000", None);
+        assert_eq!(r.client_ip(), Some("127.0.0.1".parse().unwrap()));
+        // A direct client can't name another address.
+        let r = request_from("198.51.100.4:5000", Some("203.0.113.7"));
+        assert_eq!(r.client_ip(), Some("198.51.100.4".parse().unwrap()));
+    }
+
+    /// The binary's `main` installs ring; a test must too before reqwest
+    /// builds a client.
+    fn crypto() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+
+    #[tokio::test]
+    async fn test_addr_limits_and_fail_open_config() -> Result {
+        crypto();
+        let config = r#"
+            access.http.url = "http://127.0.0.1:8471/__relay/access"
+            access.http.fail_open = true
+            [limits.addr]
+            max_conns = 64
+            conns_per_minute = 60
+            conns_burst = 120
+        "#;
+        let config = Config::from_str(config)?;
+        match &config.access {
+            AccessConfig::Http(h) => assert!(h.fail_open),
+            other => panic!("{other:?}"),
+        }
+        assert!(build_relay_config(config).await?.relay.is_some());
+        let bad = Config::from_str("[limits.addr]\nmax_conns = 0\nconns_per_minute = 1\nconns_burst = 1\n")?;
+        assert!(build_relay_config(bad).await.is_err());
+        Ok(())
+    }
+
+    /// The HTTP access check sends the client's address, and `fail_open`
+    /// admits a client only when the endpoint can't be reached.
+    // r[verify keeper.relay.access]
+    #[tokio::test]
+    async fn http_access_sends_the_address_and_fails_open() -> Result {
+        crypto();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: Url = format!("http://{}/check", listener.local_addr().unwrap()).parse().unwrap();
+        let seen = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\ntrue")
+                .await
+                .unwrap();
+            head
+        });
+        let client = reqwest::Client::builder().build().unwrap();
+        let access = HttpAccess {
+            client: client.clone(),
+            config: HttpAccessConfig { url, bearer_token: None, fail_open: false },
+        };
+        let req = request_from("127.0.0.1:5000", Some("203.0.113.7"));
+        assert!(matches!(access.on_connect(&req).await, Access::Allow));
+        let head = seen.await.unwrap();
+        assert!(head.contains("x-iroh-client-addr: 203.0.113.7"), "{head}");
+        // Nothing listens on port 9: refused at once.
+        let dead: Url = "http://127.0.0.1:9/check".parse().unwrap();
+        let closed = HttpAccess {
+            client: client.clone(),
+            config: HttpAccessConfig { url: dead.clone(), bearer_token: None, fail_open: false },
+        };
+        assert!(matches!(closed.on_connect(&req).await, Access::Deny { .. }));
+        let open = HttpAccess {
+            client,
+            config: HttpAccessConfig { url: dead, bearer_token: None, fail_open: true },
+        };
+        assert!(matches!(open.on_connect(&req).await, Access::Allow));
         Ok(())
     }
 }
