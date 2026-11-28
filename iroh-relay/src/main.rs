@@ -368,6 +368,12 @@ async fn http_access_check_inner(
             Ok(_) => Err(denied("Invalid response text (must be 'true')".into())),
             Err(err) => Err(HttpAccessError::Unreachable(format!("{err:#}"))),
         },
+        // A missing route (an older keeper) or a server error says
+        // nothing about this client: it counts as unreachable, so
+        // `fail_open` covers a deploy that updates the relay first.
+        Ok(res) if res.status() == StatusCode::NOT_FOUND || res.status().is_server_error() => Err(
+            HttpAccessError::Unreachable(format!("status code {}", res.status())),
+        ),
         Ok(res) => Err(denied(format!("Received invalid status code ({})", res.status()))),
     }
 }
@@ -1127,6 +1133,24 @@ mod tests {
         assert!(matches!(access.on_connect(&req).await, Access::Allow));
         let head = seen.await.unwrap();
         assert!(head.contains("x-iroh-client-addr: 203.0.113.7"), "{head}");
+        // A route the endpoint doesn't have (an older keeper) fails open
+        // too; a refusal never does.
+        for (status, open_ok) in [("404 Not Found", true), ("403 Forbidden", false)] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let u: Url = format!("http://{}/check", l.local_addr().unwrap()).parse().unwrap();
+            let reply = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            tokio::spawn(async move {
+                let (mut sock, _) = l.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(reply.as_bytes()).await;
+            });
+            let a = HttpAccess {
+                client: client.clone(),
+                config: HttpAccessConfig { url: u, bearer_token: None, fail_open: true },
+            };
+            assert_eq!(matches!(a.on_connect(&req).await, Access::Allow), open_ok, "{status}");
+        }
         // Nothing listens on port 9: refused at once.
         let dead: Url = "http://127.0.0.1:9/check".parse().unwrap();
         let closed = HttpAccess {
